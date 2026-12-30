@@ -1,0 +1,438 @@
+import os
+import wave
+import numpy as np
+from scipy.signal import butter, sosfilt
+
+SR = 22050
+OUT = "/home/claude/voxel_sandbox/sounds"
+os.makedirs(OUT, exist_ok=True)
+rng = np.random.default_rng(20261211)
+
+
+# ----------------------------------------------------------------- helpers
+def n_of(d):
+    return int(SR * d)
+
+
+def noise(d):
+    return rng.uniform(-1.0, 1.0, n_of(d))
+
+
+def lp(x, fc, order=2):
+    return sosfilt(butter(order, min(fc, SR * 0.45) / (SR / 2), "low", output="sos"), x)
+
+
+def hp(x, fc, order=2):
+    return sosfilt(butter(order, fc / (SR / 2), "high", output="sos"), x)
+
+
+def bp(x, lo, hi, order=2):
+    hi = min(hi, SR * 0.45)
+    return sosfilt(butter(order, [lo / (SR / 2), hi / (SR / 2)], "band", output="sos"), x)
+
+
+def env(n, tau, attack=0.002):
+    t = np.arange(n) / SR
+    return np.exp(-t / tau) * np.minimum(t / max(attack, 1e-4), 1.0)
+
+
+def sweep(d, f0, f1, tau=None):
+    n = n_of(d)
+    t = np.arange(n) / SR
+    f = f0 * (f1 / f0) ** (t / d)
+    ph = 2 * np.pi * np.cumsum(f) / SR
+    s = np.sin(ph)
+    if tau:
+        s = s * env(n, tau)
+    return s
+
+
+def tone(d, f, tau, amp=1.0):
+    n = n_of(d)
+    t = np.arange(n) / SR
+    return amp * np.sin(2 * np.pi * f * t) * env(n, tau, 0.001)
+
+
+def add(buf, x, start=0.0, gain=1.0):
+    i = n_of(start)
+    if i >= len(buf):
+        return
+    m = min(len(x), len(buf) - i)
+    buf[i:i + m] += x[:m] * gain
+
+
+def finish(x, peak=0.9, fade_ms=6):
+    x = np.asarray(x, dtype=np.float64)
+    x = np.tanh(x * 1.2)
+    m = np.max(np.abs(x))
+    if m > 0:
+        x = x / m * peak
+    f = n_of(fade_ms / 1000.0)
+    if f > 0 and len(x) > f:
+        x[-f:] *= np.linspace(1, 0, f)
+    return x
+
+
+def make_loop(x, fade_s=0.15):
+    n = n_of(fade_s)
+    body = x[:-n].copy()
+    w = np.linspace(0.0, 1.0, n)
+    body[:n] = body[:n] * w + x[-n:] * (1.0 - w)
+    return body
+
+
+def save(name, x):
+    x = np.clip(x, -1.0, 1.0)
+    data = (x * 32767).astype("<i2").tobytes()
+    with wave.open(os.path.join(OUT, name + ".wav"), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(data)
+
+
+def jitter(v, p=0.15):
+    return v * (1.0 + rng.uniform(-p, p))
+
+
+# ----------------------------------------------------------------- weapons
+def gun(d, crack_fc, body_fc, thump0, thump1, tail_tau, tail_gain, crack_tau=0.012, body_tau=0.045, echo=0.0):
+    n = n_of(d)
+    x = np.zeros(n)
+    add(x, hp(noise(d), crack_fc) * env(n, crack_tau, 0.0005), 0, 1.0)
+    add(x, lp(noise(d), body_fc) * env(n, body_tau, 0.0008), 0, 0.9)
+    add(x, sweep(d, thump0, thump1) * env(n, 0.06, 0.001), 0, 1.1)
+    add(x, lp(noise(d), 900) * env(n, tail_tau, 0.004), 0, tail_gain)
+    if echo > 0:
+        y = x.copy()
+        add(x, y, 0.16, echo)
+        add(x, y, 0.33, echo * 0.5)
+    return x
+
+
+for i in range(1, 4):
+    save("rifle_%d" % i, finish(gun(0.3, jitter(1500), jitter(3500), jitter(170), 60, 0.1, 0.25)))
+for i in range(1, 3):
+    save("shotgun_%d" % i, finish(gun(0.7, jitter(1000), jitter(2400), jitter(120), 45, 0.28, 0.4, 0.02, 0.09)))
+save("sniper_1", finish(gun(1.2, 800, 3000, 95, 35, 0.5, 0.45, 0.03, 0.12, echo=0.3)))
+
+# rocket launch: whoosh + boom
+n = n_of(1.0)
+x = np.zeros(n)
+wh = lp(noise(1.0), 2200) * np.minimum(np.arange(n) / SR / 0.12, 1.0) * np.exp(-np.arange(n) / SR / 0.45)
+add(x, wh, 0, 0.9)
+add(x, hp(noise(1.0), 3000) * env(n, 0.2, 0.01), 0, 0.25)
+add(x, sweep(1.0, 80, 38) * env(n, 0.3, 0.003), 0, 1.0)
+save("rocket_1", finish(x))
+
+# swing (whoosh)
+n = n_of(0.3)
+t = np.arange(n) / SR
+sw = bp(noise(0.3), 400, 2200) * np.sin(np.pi * np.clip(t / 0.3, 0, 1)) ** 2
+save("swing_1", finish(sw, 0.7))
+
+# sledge hit
+for i in range(1, 3):
+    n = n_of(0.4)
+    x = np.zeros(n)
+    add(x, sweep(0.4, jitter(105), 45) * env(n, 0.08, 0.001), 0, 1.2)
+    add(x, lp(noise(0.4), 1400) * env(n, 0.04, 0.0008), 0, 0.9)
+    add(x, hp(noise(0.4), 2500) * env(n, 0.008, 0.0005), 0, 0.5)
+    save("sledge_%d" % i, finish(x))
+
+# cutter loop (0.5 s, integer cycles)
+d = 0.5
+n = n_of(d)
+t = np.arange(n) / SR
+saw = sum(np.sin(2 * np.pi * 180 * k * t) / k for k in range(1, 9))
+mod = 0.6 + 0.4 * np.sin(2 * np.pi * 60 * t)
+x = 0.5 * saw + 0.5 * hp(noise(d), 2500) * mod + 0.4 * np.sin(2 * np.pi * 360 * t)
+save("cutter_loop_1", finish(make_loop(np.concatenate([x, x[:n_of(0.15)]])), 0.7))
+
+# builder place
+n = n_of(0.3)
+x = np.zeros(n)
+add(x, sweep(0.3, 150, 80) * env(n, 0.06, 0.001), 0, 1.0)
+add(x, bp(noise(0.3), 800, 3000) * env(n, 0.015, 0.0005), 0, 0.6)
+add(x, tone(0.3, 1900, 0.02, 0.3), 0.02)
+save("place_1", finish(x))
+
+# grenade pin
+n = n_of(0.25)
+x = np.zeros(n)
+for f, a in [(3100, 1.0), (4700, 0.7), (6200, 0.4)]:
+    add(x, tone(0.25, f, 0.02, a))
+add(x, hp(noise(0.25), 4000) * env(n, 0.006, 0.0003), 0, 0.8)
+add(x, tone(0.25, 2400, 0.025, 0.6), 0.09)
+save("grenade_pin_1", finish(x))
+
+# bomb beep
+save("bomb_beep_1", finish(tone(0.1, 1450, 0.05, 1.0), 0.7))
+
+# weapon switch
+n = n_of(0.2)
+x = np.zeros(n)
+add(x, hp(noise(0.2), 2000) * env(n, 0.01, 0.0005), 0.0, 0.8)
+add(x, tone(0.2, 500, 0.02, 0.5), 0.0)
+add(x, hp(noise(0.2), 2500) * env(n, 0.008, 0.0005), 0.07, 0.9)
+add(x, tone(0.2, 700, 0.02, 0.5), 0.07)
+save("switch_1", finish(x, 0.7))
+
+# ui click
+save("ui_click_1", finish(sweep(0.06, 1700, 1100, 0.015), 0.6))
+
+
+# ----------------------------------------------------------------- explosions
+def boom(d, low_fc, tau_body, tau_rumble, f0, f1, crackles):
+    n = n_of(d)
+    x = np.zeros(n)
+    add(x, lp(noise(d), 1800) * env(n, tau_body, 0.004), 0, 1.0)
+    add(x, lp(noise(d), low_fc) * env(n, tau_rumble, 0.01), 0, 1.4)
+    add(x, sweep(d, f0, f1) * env(n, tau_rumble * 0.8, 0.003), 0, 1.3)
+    add(x, hp(noise(d), 2500) * env(n, 0.03, 0.001), 0, 0.5)
+    for k in range(crackles):
+        st = rng.uniform(0.05, d * 0.7)
+        add(x, bp(noise(0.12), 500, 3000) * env(n_of(0.12), 0.025, 0.001), st, rng.uniform(0.15, 0.45) * np.exp(-st / (d * 0.5)))
+    return x
+
+
+for i in range(1, 3):
+    save("boom_big_%d" % i, finish(boom(2.4, jitter(320), 0.35, 0.8, jitter(85), 24, 18)))
+    save("boom_med_%d" % i, finish(boom(1.6, jitter(420), 0.22, 0.5, jitter(100), 30, 12)))
+save("boom_small_1", finish(boom(0.9, 600, 0.12, 0.28, 130, 45, 6)))
+
+
+# ----------------------------------------------------------------- materials
+def burst(d, lo, hi, tau, atk=0.001):
+    n = n_of(d)
+    return bp(noise(d), lo, hi) * env(n, tau, atk)
+
+
+def stone_break(d=0.7, bursts=7):
+    n = n_of(d)
+    x = np.zeros(n)
+    add(x, sweep(d, jitter(120), 55) * env(n, 0.07, 0.001), 0, 0.9)
+    add(x, lp(noise(d), 900) * env(n, 0.06, 0.001), 0, 0.7)
+    for k in range(bursts):
+        st = rng.uniform(0.0, d * 0.55)
+        add(x, burst(0.15, rng.uniform(500, 1200), rng.uniform(1800, 3500), rng.uniform(0.015, 0.04)), st, rng.uniform(0.3, 0.9))
+    return x
+
+
+def wood_break(d=0.6):
+    n = n_of(d)
+    x = np.zeros(n)
+    add(x, sweep(d, jitter(240), 150) * env(n, 0.05, 0.001), 0, 0.8)
+    add(x, burst(d, 350, 900, 0.09), 0, 0.7)
+    for k in range(rng.integers(2, 5)):
+        st = rng.uniform(0.0, d * 0.5)
+        add(x, burst(0.1, rng.uniform(900, 1600), rng.uniform(2500, 4200), 0.012, 0.0005), st, rng.uniform(0.6, 1.0))
+    return x
+
+
+def glass_break(d=0.9):
+    n = n_of(d)
+    x = np.zeros(n)
+    add(x, hp(noise(d), 3000) * env(n, 0.05, 0.0008), 0, 0.9)
+    add(x, burst(d, 1500, 6000, 0.08), 0, 0.5)
+    for k in range(rng.integers(22, 34)):
+        st = rng.uniform(0.0, d * 0.7)
+        f = rng.uniform(2200, 8000)
+        add(x, tone(0.4, f, rng.uniform(0.04, 0.2), 1.0), st, rng.uniform(0.08, 0.3))
+    return x
+
+
+def metal_hit(d=0.8):
+    n = n_of(d)
+    x = np.zeros(n)
+    f = rng.uniform(280, 650)
+    for r, a in [(1.0, 1.0), (2.32, 0.7), (4.25, 0.5), (6.63, 0.35), (9.38, 0.2)]:
+        add(x, tone(d, f * r * rng.uniform(0.98, 1.02), rng.uniform(0.15, 0.5) / (1 + r * 0.12), a))
+    add(x, hp(noise(d), 2000) * env(n, 0.01, 0.0005), 0, 0.8)
+    return x
+
+
+def dirt_break(d=0.45):
+    n = n_of(d)
+    x = np.zeros(n)
+    add(x, lp(noise(d), 500) * env(n, 0.09, 0.002), 0, 1.0)
+    add(x, lp(noise(d), 1600) * env(n, 0.04, 0.001), 0, 0.6)
+    add(x, sweep(d, 95, 60) * env(n, 0.06, 0.001), 0, 0.8)
+    return x
+
+
+def leaf_break(d=0.5):
+    n = n_of(d)
+    base = bp(noise(d), 2500, 7000)
+    wob = np.abs(lp(noise(d), 35)) * 6
+    wob = wob / max(np.max(wob), 1e-6)
+    return base * wob * env(n, 0.18, 0.03)
+
+
+def body_hit(d=0.35):
+    n = n_of(d)
+    x = np.zeros(n)
+    add(x, sweep(d, jitter(125), 70) * env(n, 0.06, 0.001), 0, 1.0)
+    add(x, lp(noise(d), 700) * env(n, 0.04, 0.001), 0, 0.8)
+    return x
+
+
+for i in range(1, 4):
+    save("break_stone_%d" % i, finish(stone_break()))
+    save("break_wood_%d" % i, finish(wood_break()))
+    save("break_glass_%d" % i, finish(glass_break()))
+    save("break_metal_%d" % i, finish(metal_hit()))
+    save("break_dirt_%d" % i, finish(dirt_break()))
+    save("body_hit_%d" % i, finish(body_hit()))
+for i in range(1, 3):
+    save("break_leaf_%d" % i, finish(leaf_break(), 0.6))
+
+# small debris impacts
+for i in range(1, 3):
+    n = n_of(0.18)
+    x = np.zeros(n)
+    add(x, burst(0.18, 1200, 3200, 0.018), 0, 1.0)
+    add(x, sweep(0.18, jitter(210), 140) * env(n, 0.03, 0.001), 0, 0.7)
+    save("imp_stone_%d" % i, finish(x, 0.8))
+    n = n_of(0.2)
+    x = np.zeros(n)
+    add(x, sweep(0.2, jitter(330), 210) * env(n, 0.035, 0.001), 0, 0.9)
+    add(x, burst(0.2, 700, 2200, 0.03), 0, 0.7)
+    save("imp_wood_%d" % i, finish(x, 0.8))
+    n = n_of(0.35)
+    x = np.zeros(n)
+    for k in range(3):
+        add(x, tone(0.3, rng.uniform(3000, 7500), rng.uniform(0.04, 0.12), 1.0), k * rng.uniform(0.01, 0.05), 0.6)
+    add(x, hp(noise(0.35), 4000) * env(n, 0.01, 0.0005), 0, 0.4)
+    save("imp_glass_%d" % i, finish(x, 0.7))
+    n = n_of(0.3)
+    x = np.zeros(n)
+    f = rng.uniform(500, 1100)
+    for r, a in [(1.0, 1.0), (2.4, 0.5), (4.1, 0.3)]:
+        add(x, tone(0.3, f * r, 0.07 / (1 + r * 0.1), a))
+    add(x, hp(noise(0.3), 2500) * env(n, 0.006, 0.0003), 0, 0.5)
+    save("imp_metal_%d" % i, finish(x, 0.7))
+n = n_of(0.2)
+x = lp(noise(0.2), 450) * env(n, 0.045, 0.002)
+save("imp_dirt_1", finish(x, 0.8))
+
+# footsteps
+for i in range(1, 3):
+    n = n_of(0.2)
+    x = np.zeros(n)
+    add(x, lp(noise(0.2), 520) * env(n, 0.05, 0.003), 0, 1.0)
+    add(x, sweep(0.2, jitter(95), 60) * env(n, 0.04, 0.001), 0, 0.6)
+    save("step_dirt_%d" % i, finish(x, 0.7))
+    x = np.zeros(n)
+    add(x, burst(0.2, 900, 2600, 0.02), 0, 1.0)
+    add(x, sweep(0.2, jitter(150), 100) * env(n, 0.03, 0.001), 0, 0.7)
+    save("step_stone_%d" % i, finish(x, 0.7))
+    x = np.zeros(n)
+    add(x, sweep(0.2, jitter(190), 130) * env(n, 0.04, 0.001), 0, 0.9)
+    add(x, burst(0.2, 450, 1300, 0.03), 0, 0.7)
+    save("step_wood_%d" % i, finish(x, 0.7))
+    x = np.zeros(n)
+    f = jitter(900)
+    for r, a in [(1.0, 1.0), (2.1, 0.5), (3.7, 0.3)]:
+        add(x, tone(0.2, f * r, 0.06, a))
+    add(x, burst(0.2, 1000, 3000, 0.012), 0, 0.6)
+    save("step_metal_%d" % i, finish(x, 0.6))
+
+# jump / land
+n = n_of(0.18)
+t = np.arange(n) / SR
+save("jump_1", finish(lp(noise(0.18), 1500) * np.sin(np.pi * np.clip(t / 0.18, 0, 1)), 0.45))
+n = n_of(0.3)
+x = np.zeros(n)
+add(x, sweep(0.3, 105, 50) * env(n, 0.07, 0.001), 0, 1.0)
+add(x, lp(noise(0.3), 700) * env(n, 0.05, 0.001), 0, 0.8)
+save("land_1", finish(x, 0.8))
+
+# collapse rumble
+for i in range(1, 3):
+    d = 2.6
+    n = n_of(d)
+    t = np.arange(n) / SR
+    x = np.zeros(n)
+    rumble = lp(noise(d), 260) * (0.5 + 0.5 * np.abs(lp(noise(d), 6)) * 8) * np.minimum(t / 0.2, 1.0) * np.exp(-t / 1.1)
+    add(x, rumble, 0, 1.6)
+    add(x, sweep(d, 55, 28) * env(n, 0.9, 0.05), 0, 0.9)
+    for k in range(14):
+        st = rng.uniform(0.05, 1.7)
+        add(x, stone_break(0.5, 4), st, rng.uniform(0.2, 0.6) * np.exp(-st / 1.4))
+    save("collapse_%d" % i, finish(x))
+
+# ----------------------------------------------------------------- ambience loops (4 s)
+d = 4.0
+n = n_of(d)
+t = np.arange(n) / SR
+lfo = 0.55 + 0.25 * np.sin(2 * np.pi * 0.25 * t) + 0.2 * np.sin(2 * np.pi * 0.5 * t + 1.3)
+wind = lp(noise(d), 900) * lfo + 0.5 * bp(noise(d), 200, 600) * (0.6 + 0.4 * np.sin(2 * np.pi * 0.75 * t))
+save("amb_wind_1", finish(make_loop(np.concatenate([wind, wind[:n_of(0.3)]]), 0.3), 0.45))
+
+hum = sum(a * np.sin(2 * np.pi * 50 * k * t + k) for k, a in [(1, 1.0), (2, 0.6), (3, 0.3), (4, 0.15)])
+sub = lp(noise(d), 180) * 1.2 + 0.08 * hp(noise(d), 4000)
+x = 0.5 * hum + sub
+save("amb_subway_1", finish(make_loop(np.concatenate([x, x[:n_of(0.3)]]), 0.3), 0.45))
+
+city = lp(noise(d), 650) * (0.6 + 0.3 * np.sin(2 * np.pi * 0.25 * t + 0.7)) + 0.25 * bp(noise(d), 800, 2500) * (0.5 + 0.5 * np.sin(2 * np.pi * 0.5 * t))
+save("amb_city_1", finish(make_loop(np.concatenate([city, city[:n_of(0.3)]]), 0.3), 0.4))
+
+
+# ----------------------------------------------------------------- v4 additions
+for i in range(1, 3):
+    save("pistol_%d" % i, finish(gun(0.28, jitter(1800), jitter(4200), jitter(210), 90, 0.07, 0.2, 0.01, 0.03)))
+    save("smg_%d" % i, finish(gun(0.2, jitter(2000), jitter(4500), jitter(230), 110, 0.05, 0.15, 0.008, 0.025)))
+    save("enemy_shot_%d" % i, finish(gun(0.35, jitter(1200), jitter(2600), jitter(140), 70, 0.14, 0.3, 0.014, 0.05, echo=0.15), 0.8))
+
+# grenade launcher: hollow "thunk" + pop
+n = n_of(0.5)
+x = np.zeros(n)
+add(x, sweep(0.5, 200, 70) * env(n, 0.09, 0.001), 0, 1.0)
+add(x, lp(noise(0.5), 1500) * env(n, 0.05, 0.001), 0, 0.8)
+add(x, tone(0.5, 420, 0.1, 0.5), 0.0)
+add(x, hp(noise(0.5), 3000) * env(n, 0.02, 0.001), 0, 0.5)
+save("launcher_1", finish(x))
+
+# railgun: rising charge + huge crack + low boom
+d = 1.3
+n = n_of(d)
+x = np.zeros(n)
+t = np.arange(n) / SR
+charge = np.sin(2 * np.pi * np.cumsum(300 * (6.0) ** np.clip(t / 0.35, 0, 1)) / SR) * np.clip(t / 0.35, 0, 1) * (t < 0.35)
+add(x, charge, 0, 0.5)
+add(x, hp(noise(d), 1200) * env(n, 0.02, 0.0005), 0.35, 1.2)
+add(x, lp(noise(d), 2500) * env(n, 0.12, 0.001), 0.35, 0.9)
+add(x, sweep(d, 140, 30) * env(n, 0.35, 0.001), 0.35, 1.3)
+add(x, tone(d, 2200, 0.25, 0.3), 0.35)
+save("railgun_1", finish(x))
+
+# C4 beep (lower, double)
+n = n_of(0.3)
+x = np.zeros(n)
+add(x, tone(0.3, 980, 0.04, 1.0), 0.0)
+add(x, tone(0.3, 980, 0.04, 1.0), 0.12)
+save("c4_beep_1", finish(x, 0.6))
+
+# player hurt
+for i in range(1, 3):
+    n = n_of(0.35)
+    x = np.zeros(n)
+    add(x, sweep(0.35, jitter(180), 90) * env(n, 0.09, 0.002), 0, 0.9)
+    add(x, bp(noise(0.35), 300, 1400) * env(n, 0.07, 0.002), 0, 0.8)
+    add(x, hp(noise(0.35), 2000) * env(n, 0.012, 0.0005), 0, 0.4)
+    save("hurt_%d" % i, finish(x, 0.85))
+
+# water splash
+for i in range(1, 3):
+    d = 0.7
+    n = n_of(d)
+    x = np.zeros(n)
+    add(x, bp(noise(d), 600, 5000) * env(n, 0.12, 0.004), 0, 1.0)
+    add(x, lp(noise(d), 900) * env(n, 0.2, 0.01), 0.02, 0.8)
+    for k in range(10):
+        add(x, tone(0.25, rng.uniform(900, 2800), rng.uniform(0.02, 0.06), 1.0), rng.uniform(0.05, 0.4), rng.uniform(0.1, 0.25))
+    save("splash_%d" % i, finish(x, 0.8))
+
+total = sum(os.path.getsize(os.path.join(OUT, f)) for f in os.listdir(OUT))
+print(len(os.listdir(OUT)), "files,", round(total / 1024), "KB")
