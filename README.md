@@ -21,4 +21,4 @@
 
 ## 协议
 
-MIT License，见 [LICENSE](LICENSE)。
+Apache License 2.0，见 [LICENSE](LICENSE)。
